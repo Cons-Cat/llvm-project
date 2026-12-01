@@ -8,6 +8,7 @@
 
 #include "UseTrailingReturnTypeCheck.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/ASTMatchers/ASTMatchFinder.h"
 #include "clang/Lex/Preprocessor.h"
@@ -194,6 +195,28 @@ static SourceLocation findTrailingReturnTypeSourceLocation(
     break;
   }
   return Result;
+}
+
+static bool hasPostfixCDeclAttr(const FunctionDecl &F,
+                                const FunctionTypeLoc &FTL,
+                                const SourceManager &SM) {
+  TypeLoc TL = F.getTypeSourceInfo()->getTypeLoc();
+  while (!TL.getAs<FunctionTypeLoc>()) {
+    if (const auto PTL = TL.getAs<ParenTypeLoc>()) {
+      TL = PTL.getInnerLoc();
+    } else if (auto ATL = TL.getAs<AttributedTypeLoc>()) {
+      if (const auto *A = ATL.getAttrAs<CDeclAttr>();
+          A &&
+          SM.isBeforeInTranslationUnit(FTL.getRParenLoc(), A->getLocation()))
+        return true;
+      TL = ATL.getEquivalentTypeLoc();
+    } else if (const auto MQTL = TL.getAs<MacroQualifiedTypeLoc>()) {
+      TL = MQTL.getInnerLoc();
+    } else {
+      break;
+    }
+  }
+  return false;
 }
 
 static bool isCvr(Token T) {
@@ -540,15 +563,13 @@ void UseTrailingReturnTypeCheck::check(const MatchFinder::MatchResult &Result) {
   const SourceManager &SM = *Result.SourceManager;
   const LangOptions &LangOpts = getLangOpts();
 
-  const TypeSourceInfo *TSI = F->getTypeSourceInfo();
-  if (!TSI)
-    return;
-
-  const auto FTL = TSI->getTypeLoc().IgnoreParens().getAs<FunctionTypeLoc>();
+  const FunctionTypeLoc FTL = F->getFunctionTypeLoc();
   if (!FTL) {
-    // FIXME: This may happen if we have __attribute__((...)) on the function.
-    // We abort for now. Remove this when the function type location gets
-    // available in clang.
+    diag(F->getLocation(), ErrorMessageOnFunction);
+    return;
+  }
+
+  if (hasPostfixCDeclAttr(*F, FTL, SM)) {
     diag(F->getLocation(), ErrorMessageOnFunction);
     return;
   }

@@ -341,12 +341,15 @@ int g1() [[asdf]];
 int g2 [[noreturn]] ();
 // CHECK-MESSAGES: :[[@LINE-1]]:5: warning: use a trailing return type for this function [modernize-use-trailing-return-type]
 // CHECK-FIXES: auto g2 {{[[][[]}}noreturn{{[]][]]}} () -> int;
-int unsigned g3() __attribute__((cdecl)); // FunctionTypeLoc is null.
+int unsigned g3() __attribute__((cdecl));
 // CHECK-MESSAGES: :[[@LINE-1]]:14: warning: use a trailing return type for this function [modernize-use-trailing-return-type]
-int unsigned __attribute__((cdecl)) g3() ; // FunctionTypeLoc is null.
+// CHECK-FIXES: int unsigned g3() __attribute__((cdecl));
+int unsigned __attribute__((cdecl)) g3() ;
 // CHECK-MESSAGES: :[[@LINE-1]]:37: warning: use a trailing return type for this function [modernize-use-trailing-return-type]
-__attribute__((cdecl)) int unsigned g3() ; // FunctionTypeLoc is null.
+// CHECK-FIXES: auto __attribute__((cdecl)) g3() -> int unsigned ;
+__attribute__((cdecl)) int unsigned g3() ;
 // CHECK-MESSAGES: :[[@LINE-1]]:37: warning: use a trailing return type for this function [modernize-use-trailing-return-type]
+// CHECK-FIXES: __attribute__((cdecl)) auto g3() -> int unsigned ;
 
 //
 // Templates
