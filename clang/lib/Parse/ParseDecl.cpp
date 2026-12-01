@@ -2177,6 +2177,10 @@ Parser::DeclGroupPtrTy Parser::ParseDeclGroup(ParsingDeclSpec &DS,
   // attributes higher up the callchain.
   ParsedAttributes LocalAttrs(AttrFactory);
   LocalAttrs.takeAllPrependingFrom(Attrs);
+  llvm::scope_exit CleanupLateStandardAttrs([&] {
+    for (LateParsedAttribute *LA : LocalAttrs.getLateStandardAttributes())
+      delete LA;
+  });
   ParsingDeclarator D(*this, DS, LocalAttrs, Context);
   if (TemplateInfo.TemplateParams)
     D.setTemplateParameterLists(*TemplateInfo.TemplateParams);
@@ -2209,6 +2213,9 @@ Parser::DeclGroupPtrTy Parser::ParseDeclGroup(ParsingDeclSpec &DS,
       ++CurTemplateDepthTracker;
     ParseTrailingRequiresClauseWithScope(D);
   }
+
+  if (!LocalAttrs.getLateStandardAttributes().empty())
+    ParseLexedStandardAttributes(LocalAttrs, &D);
 
   // Save late-parsed attributes for now; they need to be parsed in the
   // appropriate function scope after the function Decl has been constructed.
@@ -2458,6 +2465,8 @@ Parser::DeclGroupPtrTy Parser::ParseDeclGroup(ParsingDeclSpec &DS,
       //        declarator requires-clause
       if (Tok.is(tok::kw_requires))
         ParseTrailingRequiresClauseWithScope(D);
+      if (!LocalAttrs.getLateStandardAttributes().empty())
+        ParseLexedStandardAttributes(LocalAttrs, &D);
       Decl *ThisDecl = ParseDeclarationAfterDeclarator(D, TemplateInfo);
       D.complete(ThisDecl);
       if (ThisDecl)
@@ -4909,15 +4918,17 @@ void Parser::ParseStructDeclaration(
 }
 
 ParsedAttributes Parser::ParseLexedAttributeTokens(LateParsedAttribute &LPA) {
+  CachedTokens Toks = LPA.Toks;
+
   // Create a fake EOF so that attribute parsing won't go off the end of the
   // attribute.
-  Token AttrEnd = Token::createEof(Tok.getLocation(), LPA.Toks.data());
-  LPA.Toks.push_back(AttrEnd);
+  Token AttrEnd = Token::createEof(Tok.getLocation(), Toks.data());
+  Toks.push_back(AttrEnd);
 
   // Append the current token at the end of the new token stream so that it
   // doesn't get lost.
-  LPA.Toks.push_back(Tok);
-  PP.EnterTokenStream(LPA.Toks, /*DisableMacroExpansion=*/true,
+  Toks.push_back(Tok);
+  PP.EnterTokenStream(Toks, /*DisableMacroExpansion=*/true,
                       /*IsReinject=*/true);
 
   // Drop the current token and bring the first cached one. It's the same token
@@ -4926,10 +4937,17 @@ ParsedAttributes Parser::ParseLexedAttributeTokens(LateParsedAttribute &LPA) {
 
   ParsedAttributes Attrs(AttrFactory);
 
-  ParseGNUAttributeArgs(&LPA.AttrName, LPA.AttrNameLoc, Attrs,
-                        /*EndLoc=*/nullptr, /*ScopeName=*/nullptr,
-                        SourceLocation(), ParsedAttr::Form::GNU(),
-                        /*D=*/nullptr);
+  if (LPA.Form.getSyntax() == ParsedAttr::AS_CXX11 ||
+      LPA.Form.getSyntax() == ParsedAttr::AS_C23) {
+    CachedTokens OpenMPTokens;
+    ParseCXX11AttributeArgs(&LPA.AttrName, LPA.AttrNameLoc, Attrs,
+                            /*EndLoc=*/nullptr, LPA.ScopeName, LPA.ScopeLoc,
+                            OpenMPTokens);
+  } else
+    ParseGNUAttributeArgs(&LPA.AttrName, LPA.AttrNameLoc, Attrs,
+                          /*EndLoc=*/nullptr, /*ScopeName=*/nullptr,
+                          SourceLocation(), ParsedAttr::Form::GNU(),
+                          /*D=*/nullptr);
 
   // Due to a parsing error, we either went over the cached tokens or
   // there are still cached tokens left, so we skip the leftover tokens.
@@ -4941,6 +4959,42 @@ ParsedAttributes Parser::ParseLexedAttributeTokens(LateParsedAttribute &LPA) {
     ConsumeAnyToken();
 
   return Attrs;
+}
+
+void Parser::ParseLexedStandardAttributes(ParsedAttributes &Attrs,
+                                          Declarator *D) {
+  auto &LAs = Attrs.getLateStandardAttributes();
+  SmallVector<ParmVarDecl *, 8> Params;
+  if (D && D->isFunctionDeclarator()) {
+    const DeclaratorChunk::FunctionTypeInfo &FTI = D->getFunctionTypeInfo();
+    for (unsigned I = 0; I != FTI.NumParams; ++I)
+      if (auto *Param = dyn_cast_or_null<ParmVarDecl>(FTI.Params[I].Param))
+        Params.push_back(Param);
+  }
+
+  ParseScope PrototypeScope(
+      this, Scope::FunctionPrototypeScope | Scope::DeclScope, !Params.empty());
+  if (!Params.empty())
+    Actions.ActOnReenterFunctionPrototypeParams(getCurScope(), Params);
+
+  ParsedAttributes Parsed(AttrFactory);
+  for (LateParsedAttribute *LA : LAs) {
+    ParsedAttributes One = ParseLexedAttributeTokens(*LA);
+    Parsed.takeAllAppendingFrom(One);
+  }
+
+  if (!Params.empty())
+    Actions.ActOnExitFunctionPrototypeParams(getCurScope(), Params);
+  PrototypeScope.Exit();
+
+  if (D)
+    D->takeAttributesAppending(Parsed);
+  else {
+    Attrs.takeAllAppendingFrom(Parsed);
+    for (LateParsedAttribute *LA : LAs)
+      delete LA;
+    LAs.clear();
+  }
 }
 
 void Parser::ParseLexedTypeAttribute(LateParsedTypeAttribute &LA,

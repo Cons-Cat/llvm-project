@@ -29,6 +29,7 @@
 #include "clang/Sema/Scope.h"
 #include "clang/Sema/SemaCodeCompletion.h"
 #include "clang/Sema/SemaHLSL.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/TimeProfiler.h"
 #include <optional>
 
@@ -227,8 +228,14 @@ void Parser::ParseInnerNamespace(const InnerNamespaceInfoList &InnerNSs,
     while (!tryParseMisplacedModuleImport() && Tok.isNot(tok::r_brace) &&
            Tok.isNot(tok::eof)) {
       ParsedAttributes DeclAttrs(AttrFactory);
+      llvm::scope_exit CleanupLateStandardAttrs([&] {
+        for (LateParsedAttribute *LA : DeclAttrs.getLateStandardAttributes())
+          delete LA;
+      });
       ParsedAttributes DeclSpecAttrs(AttrFactory);
-      while (MaybeParseCXX11Attributes(DeclAttrs) ||
+      while (MaybeParseCXX11Attributes(DeclAttrs,
+                                       /*OuterMightBeMessageSend=*/false,
+                                       /*ParseLateDeclAttrs=*/true) ||
              MaybeParseGNUAttributes(DeclSpecAttrs))
         ;
       ParseExternalDeclaration(DeclAttrs, DeclSpecAttrs);
@@ -323,9 +330,14 @@ Decl *Parser::ParseLinkage(ParsingDeclSpec &DS, DeclaratorContext Context) {
                 Tok.is(tok::l_brace) ? Tok.getLocation() : SourceLocation());
 
   ParsedAttributes DeclAttrs(AttrFactory);
+  llvm::scope_exit CleanupLateStandardAttrs([&] {
+    for (LateParsedAttribute *LA : DeclAttrs.getLateStandardAttributes())
+      delete LA;
+  });
   ParsedAttributes DeclSpecAttrs(AttrFactory);
 
-  while (MaybeParseCXX11Attributes(DeclAttrs) ||
+  while (MaybeParseCXX11Attributes(DeclAttrs, /*OuterMightBeMessageSend=*/false,
+                                   /*ParseLateDeclAttrs=*/true) ||
          MaybeParseGNUAttributes(DeclSpecAttrs))
     ;
 
@@ -377,8 +389,14 @@ Decl *Parser::ParseLinkage(ParsingDeclSpec &DS, DeclaratorContext Context) {
       [[fallthrough]];
     default:
       ParsedAttributes DeclAttrs(AttrFactory);
+      llvm::scope_exit CleanupNestedLateStandardAttrs([&] {
+        for (LateParsedAttribute *LA : DeclAttrs.getLateStandardAttributes())
+          delete LA;
+      });
       ParsedAttributes DeclSpecAttrs(AttrFactory);
-      while (MaybeParseCXX11Attributes(DeclAttrs) ||
+      while (MaybeParseCXX11Attributes(DeclAttrs,
+                                       /*OuterMightBeMessageSend=*/false,
+                                       /*ParseLateDeclAttrs=*/true) ||
              MaybeParseGNUAttributes(DeclSpecAttrs))
         ;
       ParseExternalDeclaration(DeclAttrs, DeclSpecAttrs);
@@ -415,7 +433,12 @@ Decl *Parser::ParseExportDeclaration() {
   if (Tok.isNot(tok::l_brace)) {
     // FIXME: Factor out a ParseExternalDeclarationWithAttrs.
     ParsedAttributes DeclAttrs(AttrFactory);
-    MaybeParseCXX11Attributes(DeclAttrs);
+    llvm::scope_exit CleanupLateStandardAttrs([&] {
+      for (LateParsedAttribute *LA : DeclAttrs.getLateStandardAttributes())
+        delete LA;
+    });
+    MaybeParseCXX11Attributes(DeclAttrs, /*OuterMightBeMessageSend=*/false,
+                              /*ParseLateDeclAttrs=*/true);
     ParsedAttributes EmptyDeclSpecAttrs(AttrFactory);
     ParseExternalDeclaration(DeclAttrs, EmptyDeclSpecAttrs);
     return Actions.ActOnFinishExportDecl(getCurScope(), ExportDecl,
@@ -428,7 +451,12 @@ Decl *Parser::ParseExportDeclaration() {
   while (!tryParseMisplacedModuleImport() && Tok.isNot(tok::r_brace) &&
          Tok.isNot(tok::eof)) {
     ParsedAttributes DeclAttrs(AttrFactory);
-    MaybeParseCXX11Attributes(DeclAttrs);
+    llvm::scope_exit CleanupLateStandardAttrs([&] {
+      for (LateParsedAttribute *LA : DeclAttrs.getLateStandardAttributes())
+        delete LA;
+    });
+    MaybeParseCXX11Attributes(DeclAttrs, /*OuterMightBeMessageSend=*/false,
+                              /*ParseLateDeclAttrs=*/true);
     ParsedAttributes EmptyDeclSpecAttrs(AttrFactory);
     ParseExternalDeclaration(DeclAttrs, EmptyDeclSpecAttrs);
   }
@@ -2826,8 +2854,13 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclaration(
   }
 
   ParsedAttributes DeclAttrs(AttrFactory);
+  llvm::scope_exit CleanupLateStandardAttrs([&] {
+    for (LateParsedAttribute *LA : DeclAttrs.getLateStandardAttributes())
+      delete LA;
+  });
   // Optional C++11 attribute-specifier
-  MaybeParseCXX11Attributes(DeclAttrs);
+  MaybeParseCXX11Attributes(DeclAttrs, /*OuterMightBeMessageSend=*/false,
+                            /*ParseLateDeclAttrs=*/true);
 
   // The next token may be an OpenMP pragma annotation token. That would
   // normally be handled from ParseCXXClassMemberDeclarationWithPragmas, but in
@@ -2861,7 +2894,8 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclaration(
   // Hold late-parsed attributes so we can attach a Decl to them later.
   LateParsedAttrList CommonLateParsedAttrs;
 
-  while (MaybeParseCXX11Attributes(DeclAttrs) ||
+  while (MaybeParseCXX11Attributes(DeclAttrs, /*OuterMightBeMessageSend=*/false,
+                                   /*ParseLateDeclAttrs=*/true) ||
          MaybeParseGNUAttributes(DeclSpecAttrs, &CommonLateParsedAttrs) ||
          MaybeParseMicrosoftAttributes(DeclSpecAttrs))
     ;
@@ -3049,6 +3083,8 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclaration(
     TryConsumeToken(tok::semi);
     return nullptr;
   }
+  if (!DeclAttrs.getLateStandardAttributes().empty())
+    ParseLexedStandardAttributes(DeclAttrs, &DeclaratorInfo);
 
   if (IsTemplateSpecOrInst)
     SAC.done();
@@ -3325,6 +3361,8 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclaration(
     if (ParseCXXMemberDeclaratorBeforeInitializer(
             DeclaratorInfo, VS, BitfieldSize, LateParsedAttrs))
       break;
+    if (!DeclAttrs.getLateStandardAttributes().empty())
+      ParseLexedStandardAttributes(DeclAttrs, &DeclaratorInfo);
   }
 
   if (ExpectSemi &&
@@ -4632,7 +4670,8 @@ bool Parser::ParseCXX11AttributeArgs(
 
 void Parser::ParseCXX11AttributeSpecifierInternal(ParsedAttributes &Attrs,
                                                   CachedTokens &OpenMPTokens,
-                                                  SourceLocation *EndLoc) {
+                                                  SourceLocation *EndLoc,
+                                                  bool ParseLateDeclAttrs) {
   if (Tok.is(tok::kw_alignas)) {
     // alignas is a valid token in C23 but it is not an attribute, it's a type-
     // specifier-qualifier, which means it has different parsing behavior. We
@@ -4740,10 +4779,30 @@ void Parser::ParseCXX11AttributeSpecifierInternal(ParsedAttributes &Attrs,
       }
     }
 
-    // Parse attribute arguments
-    if (Tok.is(tok::l_paren))
+    // The arguments to enable_if at the beginning of a declaration must be
+    // parsed after the function declarator introduces its parameters and
+    // before Sema creates the declaration. The condition participates in
+    // declaration identity.
+    if (Tok.is(tok::l_paren) && ParseLateDeclAttrs && ScopeName &&
+        (ScopeName->isStr("clang") || ScopeName->isStr("_Clang")) &&
+        (AttrName->isStr("enable_if") || AttrName->isStr("__enable_if__"))) {
+      auto *LA = new LateParsedAttribute(
+          this, *AttrName, AttrLoc, ScopeName, ScopeLoc,
+          getLangOpts().CPlusPlus ? ParsedAttr::Form::CXX11()
+                                  : ParsedAttr::Form::C23());
+      Attrs.getLateStandardAttributes().push_back(LA);
+      LA->Toks.push_back(Tok);
+      ConsumeParen();
+      ConsumeAndStoreUntil(tok::r_paren, LA->Toks, /*StopAtSemi=*/true);
+      ParsedAttr *Placeholder = Attrs.addNew(
+          AttrName, AttrLoc, AttributeScopeInfo(ScopeName, ScopeLoc), nullptr,
+          0, LA->Form);
+      Placeholder->setInvalid();
+      AttrParsed = true;
+    } else if (Tok.is(tok::l_paren)) {
       AttrParsed = ParseCXX11AttributeArgs(AttrName, AttrLoc, Attrs, EndLoc,
                                            ScopeName, ScopeLoc, OpenMPTokens);
+    }
 
     if (!AttrParsed) {
       Attrs.addNew(AttrName,
@@ -4774,12 +4833,16 @@ void Parser::ParseCXX11AttributeSpecifierInternal(ParsedAttributes &Attrs,
     SkipUntil(tok::r_square);
 }
 
-void Parser::ParseCXX11Attributes(ParsedAttributes &Attrs) {
+void Parser::ParseCXX11Attributes(ParsedAttributes &Attrs,
+                                  bool ParseLateDeclAttrs) {
   SourceLocation StartLoc = Tok.getLocation();
   SourceLocation EndLoc = StartLoc;
 
   do {
-    ParseCXX11AttributeSpecifier(Attrs, &EndLoc);
+    CachedTokens OpenMPTokens;
+    ParseCXX11AttributeSpecifierInternal(Attrs, OpenMPTokens, &EndLoc,
+                                         ParseLateDeclAttrs);
+    ReplayOpenMPAttributeTokens(OpenMPTokens);
   } while (isAllowedCXX11AttributeSpecifier());
 
   Attrs.Range = SourceRange(StartLoc, EndLoc);

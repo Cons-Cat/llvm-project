@@ -1327,6 +1327,17 @@ which overload is selected based on the values of the function's arguments.
 When combined with the `overloadable` attribute, this feature is also
 available in C.
 
+The GNU spelling can be written after a function declarator. The C++11 and C23
+spellings can be written at the beginning of a declaration:
+
+```c++
+[[clang::enable_if(x > 0, "chosen when 'x' is positive")]]
+void f(int x);
+```
+
+The standard attribute spelling is accepted only at the beginning of a
+declaration. It is not accepted in trailing declarator or type positions.
+
 ```c++
 int isdigit(int c);
 int isdigit(int c)

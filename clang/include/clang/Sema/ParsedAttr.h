@@ -40,6 +40,7 @@ class LangOptions;
 class Sema;
 class Stmt;
 class TargetInfo;
+struct LateParsedAttribute;
 
 /// Represents information about a change in availability for
 /// an entity, which is part of the encoding of the 'availability'
@@ -963,6 +964,15 @@ public:
   ParsedAttributes(ParsedAttributes &&G) = default;
 
   AttributePool &getPool() const { return pool; }
+  /// Standard attributes at the beginning of a declaration may need their
+  /// arguments parsed after the declarator. The parser owns these objects.
+  SmallVector<LateParsedAttribute *, 2> &getLateStandardAttributes() {
+    return LateStandardAttrs;
+  }
+  const SmallVector<LateParsedAttribute *, 2> &
+  getLateStandardAttributes() const {
+    return LateStandardAttrs;
+  }
 
   void takeAllPrependingFrom(ParsedAttributes &Other) {
     assert(&Other != this &&
@@ -970,6 +980,10 @@ public:
     prepend(Other.begin(), Other.end());
     Other.clearListOnly();
     pool.takeAllFrom(Other.pool);
+    LateStandardAttrs.insert(LateStandardAttrs.begin(),
+                             Other.LateStandardAttrs.begin(),
+                             Other.LateStandardAttrs.end());
+    Other.LateStandardAttrs.clear();
   }
 
   void takeAllAppendingFrom(ParsedAttributes &Other) {
@@ -978,6 +992,9 @@ public:
     append(Other.begin(), Other.end());
     Other.clearListOnly();
     pool.takeAllFrom(Other.pool);
+    LateStandardAttrs.append(Other.LateStandardAttrs.begin(),
+                             Other.LateStandardAttrs.end());
+    Other.LateStandardAttrs.clear();
   }
 
   void takeOneFrom(ParsedAttributes &Other, ParsedAttr *PA) {
@@ -992,6 +1009,7 @@ public:
   void clear() {
     clearListOnly();
     pool.clear();
+    LateStandardAttrs.clear();
     Range = SourceRange();
   }
 
@@ -1071,6 +1089,7 @@ public:
 
 private:
   mutable AttributePool pool;
+  SmallVector<LateParsedAttribute *, 2> LateStandardAttrs;
 };
 
 /// Consumes the attributes from `Second` and concatenates them

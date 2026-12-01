@@ -201,6 +201,9 @@ struct LateParsedAttribute : public LateParsedDeclaration {
   IdentifierInfo &AttrName;
   IdentifierInfo *MacroII = nullptr;
   SourceLocation AttrNameLoc;
+  IdentifierInfo *ScopeName = nullptr;
+  SourceLocation ScopeLoc;
+  ParsedAttr::Form Form = ParsedAttr::Form::GNU();
   SmallVector<Decl *, 2> Decls;
 
   /// Parameters of the prototype the attribute was written on, kept because
@@ -220,6 +223,14 @@ public:
   explicit LateParsedAttribute(Parser *P, IdentifierInfo &Name,
                                SourceLocation Loc)
       : LateParsedAttribute(P, Name, Loc, Kind::Declaration) {}
+  LateParsedAttribute(Parser *P, IdentifierInfo &Name, SourceLocation Loc,
+                      IdentifierInfo *ScopeName, SourceLocation ScopeLoc,
+                      ParsedAttr::Form Form)
+      : LateParsedAttribute(P, Name, Loc, Kind::Declaration) {
+    this->ScopeName = ScopeName;
+    this->ScopeLoc = ScopeLoc;
+    this->Form = Form;
+  }
 
   void ParseLexedAttributes() override;
 
@@ -1538,6 +1549,7 @@ private:
   /// attributes. Shared implementation used by both ParseLexedAttribute and
   /// ParseLexedTypeAttribute.
   ParsedAttributes ParseLexedAttributeTokens(LateParsedAttribute &LPA);
+  void ParseLexedStandardAttributes(ParsedAttributes &Attrs, Declarator *D);
   /// Diagnose a late-parsed attribute naming a parameter that it cannot, and
   /// return true if it must be dropped.
   bool checkLateAttributeParamRefs(const LateParsedAttribute &LPA,
@@ -2155,6 +2167,8 @@ private:
     if (Attrs.Range.isInvalid())
       return;
     DiagnoseProhibitedAttributes(Attrs, FixItLoc);
+    for (LateParsedAttribute *LA : Attrs.getLateStandardAttributes())
+      delete LA;
     Attrs.clear();
   }
 
@@ -2349,9 +2363,10 @@ private:
   }
 
   bool MaybeParseCXX11Attributes(ParsedAttributes &Attrs,
-                                 bool OuterMightBeMessageSend = false) {
+                                 bool OuterMightBeMessageSend = false,
+                                 bool ParseLateDeclAttrs = false) {
     if (isAllowedCXX11AttributeSpecifier(false, OuterMightBeMessageSend)) {
-      ParseCXX11Attributes(Attrs);
+      ParseCXX11Attributes(Attrs, ParseLateDeclAttrs);
       return true;
     }
     return false;
@@ -3083,7 +3098,8 @@ private:
   /// \endverbatim
   void ParseCXX11AttributeSpecifierInternal(ParsedAttributes &Attrs,
                                             CachedTokens &OpenMPTokens,
-                                            SourceLocation *EndLoc = nullptr);
+                                            SourceLocation *EndLoc = nullptr,
+                                            bool ParseLateDeclAttrs = false);
   void ParseCXX11AttributeSpecifier(ParsedAttributes &Attrs,
                                     SourceLocation *EndLoc = nullptr) {
     CachedTokens OpenMPTokens;
@@ -3097,7 +3113,8 @@ private:
   /// attribute-specifier-seq:
   ///       attribute-specifier-seq[opt] attribute-specifier
   /// \endverbatim
-  void ParseCXX11Attributes(ParsedAttributes &attrs);
+  void ParseCXX11Attributes(ParsedAttributes &attrs,
+                            bool ParseLateDeclAttrs = false);
 
   /// ParseCXX11AttributeArgs -- Parse a C++11 attribute-argument-clause.
   /// Parses a C++11 (or C23)-style attribute argument list. Returns true

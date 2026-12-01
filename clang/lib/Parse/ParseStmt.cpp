@@ -66,8 +66,13 @@ StmtResult Parser::ParseStatementOrDeclaration(StmtVector &Stmts,
   // at the start of the statement. Thus, we're not using MaybeParseAttributes
   // here because we don't want to allow arbitrary orderings.
   ParsedAttributes CXX11Attrs(AttrFactory);
+  llvm::scope_exit CleanupLateStandardAttrs([&] {
+    for (LateParsedAttribute *LA : CXX11Attrs.getLateStandardAttributes())
+      delete LA;
+  });
   bool HasStdAttr =
-      MaybeParseCXX11Attributes(CXX11Attrs, /*MightBeObjCMessageSend*/ true);
+      MaybeParseCXX11Attributes(CXX11Attrs, /*MightBeObjCMessageSend=*/true,
+                                /*ParseLateDeclAttrs=*/true);
   ParsedAttributes GNUOrMSAttrs(AttrFactory);
   if (getLangOpts().OpenCL)
     MaybeParseGNUAttributes(GNUOrMSAttrs);
@@ -81,6 +86,9 @@ StmtResult Parser::ParseStatementOrDeclaration(StmtVector &Stmts,
   MaybeDestroyTemplateIds();
 
   takeAndConcatenateAttrs(CXX11Attrs, std::move(GNUOrMSAttrs));
+
+  if (!CXX11Attrs.getLateStandardAttributes().empty())
+    ParseLexedStandardAttributes(CXX11Attrs, /*D=*/nullptr);
 
   assert((CXX11Attrs.empty() || Res.isInvalid() || Res.isUsable()) &&
          "attributes on empty statement");
@@ -196,7 +204,9 @@ Retry:
   }
 
   default: {
-    if (getLangOpts().CPlusPlus && MaybeParseCXX11Attributes(CXX11Attrs, true))
+    if (getLangOpts().CPlusPlus &&
+        MaybeParseCXX11Attributes(CXX11Attrs, /*OuterMightBeMessageSend=*/true,
+                                  /*ParseLateDeclAttrs=*/true))
       goto Retry;
 
     bool HaveAttrs = !CXX11Attrs.empty() || !GNUAttrs.empty();
@@ -354,6 +364,9 @@ Retry:
            : Diag(AL.getRange().getBegin(), diag::warn_attribute_ignored))
           << AL;
     // Prevent these from being interpreted as statement attributes later on.
+    for (LateParsedAttribute *LA : CXX11Attrs.getLateStandardAttributes())
+      delete LA;
+    CXX11Attrs.getLateStandardAttributes().clear();
     CXX11Attrs.clear();
     ProhibitAttributes(GNUAttrs);
     bool msAsm = false;

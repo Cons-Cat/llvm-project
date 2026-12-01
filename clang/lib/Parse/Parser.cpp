@@ -26,6 +26,7 @@
 #include "clang/Sema/ParsedTemplate.h"
 #include "clang/Sema/Scope.h"
 #include "clang/Sema/SemaCodeCompletion.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/STLForwardCompat.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/TimeProfiler.h"
@@ -709,12 +710,17 @@ bool Parser::ParseTopLevelDecl(DeclGroupPtrTy &Result,
   }
 
   ParsedAttributes DeclAttrs(AttrFactory);
+  llvm::scope_exit CleanupLateStandardAttrs([&] {
+    for (LateParsedAttribute *LA : DeclAttrs.getLateStandardAttributes())
+      delete LA;
+  });
   ParsedAttributes DeclSpecAttrs(AttrFactory);
   // GNU attributes are applied to the declaration specification while the
   // standard attributes are applied to the declaration.  We parse the two
   // attribute sets into different containters so we can apply them during
   // the regular parsing process.
-  while (MaybeParseCXX11Attributes(DeclAttrs) ||
+  while (MaybeParseCXX11Attributes(DeclAttrs, /*OuterMightBeMessageSend=*/false,
+                                   /*ParseLateDeclAttrs=*/true) ||
          MaybeParseGNUAttributes(DeclSpecAttrs))
     ;
 
