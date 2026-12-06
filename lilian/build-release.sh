@@ -20,6 +20,14 @@ name=llvm-lilian-${revision}-x86_64-linux
 toolchain=${build}/${name}
 libxml2=libxml2-2.13.9
 libxml2_sha256=a2c9ae7b770da34860050c309f903221c67830c86e4a7e760692b803df95143a
+ncurses=ncurses-6.6
+ncurses_sha256=355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11
+libedit=libedit-20260512-3.1
+libedit_sha256=432d5e7ea8b0116dd39f2eca7bc11d0eed77faa6b77ea526ace89907c23ea4a0
+zstd=zstd-1.6.0
+zstd_sha256=2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
+xz=xz-5.8.5
+xz_sha256=753b33d20371fc0765e202763ef7771000b255fcb0b73951cf8c2baa86be47d2
 host_llvm=${libcat}/.cache/cat-llvm
 train=${build}/train
 mkdir -p "${build}"
@@ -28,7 +36,7 @@ mkdir -p "${build}"
 # `gcc_install_dir` set. The host clang needs gcc-toolset's libstdc++, because
 # the system GCC 8 lacks one.
 in_manylinux() {
-  podman run --rm -v "${src}:/src:ro,z" -v "${build}:/build:z" -v "${host_llvm}:/host-llvm:ro,z" \
+  podman run --rm --cap-add=SYS_PTRACE -v "${src}:/src:ro,z" -v "${build}:/build:z" -v "${host_llvm}:/host-llvm:ro,z" \
     -w /build "${image}" bash -euo pipefail -c "
     pipx install -q ninja && export PATH=\$PATH:/root/.local/bin
     git config --global --add safe.directory /src
@@ -105,6 +113,9 @@ if [[ ! -f ${build}/clang.profdata ]]; then
   train "${build}/obj-instrumented/bin:${host_llvm}/bin" "env LLVM_PROFILE_FILE='${build}/profiles/%4m.profraw'"
   "${host_llvm}/bin/llvm-profdata" merge -o "${build}/clang.profdata" "${build}/profiles"
   rm -rf "${build}/profiles"
+  # Ninja does not know that objects depend on the profile, and full LTO
+  # rejects objects built from different profiles.
+  rm -rf "${build}/obj"
 fi
 
 in_manylinux "
@@ -135,6 +146,68 @@ in_manylinux "
     ninja -C /build/libxml2-obj install
   fi
 
+  # libedit gives \`clang-repl\` line editing, history, and tab completion. Link
+  # it and ncurses' terminfo library statically too. Terminfo files live in
+  # different directories on different distros, so search all of them.
+  if [[ ! -f /build/ncurses/lib/libtinfo.a ]]; then
+    curl -fsSL https://invisible-island.net/archives/ncurses/${ncurses}.tar.gz -o /build/${ncurses}.tar.gz
+    echo '${ncurses_sha256}  /build/${ncurses}.tar.gz' | sha256sum -c
+    tar -C /build -xf /build/${ncurses}.tar.gz
+    (cd /build/${ncurses} && ./configure --prefix=/build/ncurses CFLAGS='-O2 -fPIC' \
+      --with-termlib --without-shared --with-normal --without-debug \
+      --without-cxx --without-cxx-binding --without-ada --without-progs \
+      --without-tests --without-manpages --disable-db-install --enable-overwrite --disable-widec \
+      --with-default-terminfo-dir=/usr/share/terminfo \
+      --with-terminfo-dirs=/etc/terminfo:/lib/terminfo:/usr/share/terminfo:/usr/lib/terminfo \
+      && make -j\$(nproc) && make install.libs)
+  fi
+  if [[ ! -f /build/libedit/lib/libedit.a ]]; then
+    curl -fsSL https://thrysoee.dk/editline/${libedit}.tar.gz -o /build/${libedit}.tar.gz
+    echo '${libedit_sha256}  /build/${libedit}.tar.gz' | sha256sum -c
+    tar -C /build -xf /build/${libedit}.tar.gz
+    (cd /build/${libedit} && ./configure --prefix=/build/libedit \
+      --disable-shared --enable-static --with-pic CFLAGS=-O2 \
+      CPPFLAGS=-I/build/ncurses/include LDFLAGS=-L/build/ncurses/lib \
+      && make -j\$(nproc) && make install)
+  fi
+
+  # zstd compresses debug info faster and smaller than zlib, and lldb reads
+  # the xz-compressed symbols (\`.gnu_debugdata\`) that distros ship.
+  if [[ ! -f /build/zstd/lib/libzstd.a ]]; then
+    curl -fsSL https://github.com/facebook/zstd/releases/download/v${zstd#zstd-}/${zstd}.tar.gz -o /build/${zstd}.tar.gz
+    echo '${zstd_sha256}  /build/${zstd}.tar.gz' | sha256sum -c
+    tar -C /build -xf /build/${zstd}.tar.gz
+    cmake -S /build/${zstd}/build/cmake -B /build/zstd-obj -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/build/zstd \
+      -DCMAKE_INSTALL_LIBDIR=lib \
+      -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+      -DZSTD_BUILD_SHARED=OFF \
+      -DZSTD_BUILD_PROGRAMS=OFF \
+      -DZSTD_BUILD_TESTS=OFF
+    ninja -C /build/zstd-obj install
+  fi
+  if [[ ! -f /build/xz/lib/liblzma.a ]]; then
+    curl -fsSL https://github.com/tukaani-project/xz/releases/download/v${xz#xz-}/${xz}.tar.xz -o /build/${xz}.tar.xz
+    echo '${xz_sha256}  /build/${xz}.tar.xz' | sha256sum -c
+    tar -C /build -xf /build/${xz}.tar.xz
+    cmake -S /build/${xz} -B /build/xz-obj -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/build/xz \
+      -DCMAKE_INSTALL_LIBDIR=lib \
+      -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+      -DBUILD_SHARED_LIBS=OFF \
+      -DXZ_TOOL_XZ=OFF \
+      -DXZ_TOOL_XZDEC=OFF \
+      -DXZ_TOOL_LZMADEC=OFF \
+      -DXZ_TOOL_LZMAINFO=OFF \
+      -DXZ_TOOL_SCRIPTS=OFF \
+      -DXZ_NLS=OFF \
+      -DXZ_DOC=OFF \
+      -DBUILD_TESTING=OFF
+    ninja -C /build/xz-obj install
+  fi
+
   # \`-Wl,-q\` keeps the relocations that BOLT needs. The toolchain is
   # installed unstripped, and stripped after BOLT runs. Full LTO makes both
   # compiling and linking need much more memory, so fewer of them run at once.
@@ -143,7 +216,7 @@ in_manylinux "
     -DCMAKE_INSTALL_PREFIX=/build/${name} \
     -DCMAKE_EXE_LINKER_FLAGS=-Wl,-q \
     -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-q \
-    -DLLVM_ENABLE_PROJECTS='bolt;clang;clang-tools-extra;lld' \
+    -DLLVM_ENABLE_PROJECTS='bolt;clang;clang-tools-extra;lld;lldb' \
     -DLLVM_ENABLE_RUNTIMES=compiler-rt \
     -DLLVM_ENABLE_LTO=Full \
     -DLLVM_PROFDATA_FILE=/build/clang.profdata \
@@ -155,9 +228,34 @@ in_manylinux "
     -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=OFF \
     -DLLVM_ENABLE_LIBXML2=FORCE_ON \
     -DLIBXML2_INCLUDE_DIR=/build/libxml2/include/libxml2 \
-    -DLIBXML2_LIBRARY=/build/libxml2/lib/libxml2.a
+    -DLIBXML2_LIBRARY=/build/libxml2/lib/libxml2.a \
+    -DLLVM_ENABLE_LIBEDIT=FORCE_ON \
+    -DLibEdit_INCLUDE_DIRS=/build/libedit/include \
+    '-DLibEdit_LIBRARIES=/build/libedit/lib/libedit.a;/build/ncurses/lib/libtinfo.a' \
+    -DLLVM_ENABLE_ZSTD=FORCE_ON \
+    -DLLVM_USE_STATIC_ZSTD=ON \
+    -Dzstd_INCLUDE_DIR=/build/zstd/include \
+    -Dzstd_LIBRARY=/build/zstd/lib/libzstd.a \
+    -Dzstd_STATIC_LIBRARY=/build/zstd/lib/libzstd.a \
+    -DLLVM_ENABLE_LZMA=FORCE_ON \
+    -DLIBLZMA_INCLUDE_DIR=/build/xz/include \
+    -DLIBLZMA_LIBRARY=/build/xz/lib/liblzma.a \
+    -DLLDB_ENABLE_LIBEDIT=ON \
+    -DLLDB_ENABLE_LIBXML2=ON \
+    -DLLDB_ENABLE_PYTHON=OFF \
+    -DLLDB_ENABLE_LUA=OFF \
+    -DLLDB_ENABLE_SWIG=OFF \
+    -DLLDB_ENABLE_CURSES=OFF \
+    -DLLDB_ENABLE_TREESITTER=OFF
   rm -rf /build/${name}
   ninja -C /build/obj install
+  # \`clang-repl --oop-executor\` runs code in this, beside itself. LLVM installs
+  # it only with its test utilities.
+  cp /build/obj/bin/llvm-jitlink-executor /build/${name}/bin
+  # It looks for the ORC runtime only in the per-target runtime directory.
+  resource_dir=\$(/build/${name}/bin/clang -print-resource-dir)
+  mkdir -p \${resource_dir}/lib/x86_64-unknown-linux-gnu
+  ln -s ../linux/liborc_rt-x86_64.a \${resource_dir}/lib/x86_64-unknown-linux-gnu/liborc_rt.a
   rm -rf /build/${name}/include /build/${name}/lib/cmake /build/${name}/share/man
   find /build/${name}/lib -maxdepth 1 -name '*.a' ! -name 'libbolt_rt_*' -delete
 
@@ -223,6 +321,8 @@ find "${toolchain}/bin" "${toolchain}/lib" -maxdepth 1 -type f ! -name '*.a' |
     fi
   done
 
+in_manylinux "/src/lilian/smoke-test.sh /build/${name}"
+
 tar -C "${build}" -cf - "${name}" | zstd -T0 -19 -o "${build}/${name}.tar.zst" -f
 (cd "${build}" && sha256sum "${name}.tar.zst") | tee "${build}/${name}.tar.zst.sha256"
 
@@ -230,6 +330,6 @@ if [[ "${2:-}" == --publish ]]; then
   git -C "${src}" push --force-with-lease origin "HEAD:refs/heads/lilian"
   gh release create "lilian-${revision}" --repo Cons-Cat/llvm-project \
     --target "$(git -C "${src}" rev-parse HEAD)" --title "llvm-lilian ${revision}" \
-    --notes "Portable Linux x86-64 toolchain from \`lilian\` at ${revision} (GlibC 2.28+). It is compiled by clang with full LTO and PGO, and optimized with BOLT, from profiles of building libCat. Includes clang-cl, lld-link, llvm-mt, llvm-lib, llvm-rc, and compiler-rt (builtins, sanitizers, libFuzzer, profiling) for cross-compiling to Windows, and llvm-bolt, perf2bolt, and merge-fdata." \
+    --notes "Portable Linux x86-64 toolchain from \`lilian\` at ${revision} (GlibC 2.28+). It is compiled by clang with full LTO and PGO, and optimized with BOLT, from profiles of building libCat. Includes clang-cl, lld-link, llvm-mt, llvm-lib, llvm-rc, and compiler-rt (builtins, sanitizers, libFuzzer, profiling) for cross-compiling to Windows, llvm-bolt, perf2bolt, and merge-fdata, and lldb, lldb-server, and lldb-dap. clang-repl and lldb have line editing, and clang-repl can run code out of process with llvm-jitlink-executor. Reads and writes zstd-compressed debug info." \
     "${build}/${name}.tar.zst" "${build}/${name}.tar.zst.sha256"
 fi
