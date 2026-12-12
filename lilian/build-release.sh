@@ -18,6 +18,8 @@ image=quay.io/pypa/manylinux_2_28_x86_64
 revision=$(git -C "${src}" rev-parse --short=12 HEAD)
 name=llvm-lilian-${revision}-x86_64-linux
 toolchain=${build}/${name}
+win_name=llvm-lilian-${revision}-x86_64-windows
+win_toolchain=${build}/${win_name}
 libxml2=libxml2-2.13.9
 libxml2_sha256=a2c9ae7b770da34860050c309f903221c67830c86e4a7e760692b803df95143a
 ncurses=ncurses-6.6
@@ -323,13 +325,129 @@ find "${toolchain}/bin" "${toolchain}/lib" -maxdepth 1 -type f ! -name '*.a' |
 
 in_manylinux "/src/lilian/smoke-test.sh /build/${name}"
 
+# A Windows-hosted toolchain (clang-cl.exe, lld-link.exe, clangd.exe, ...),
+# cross-compiled by the Linux one with ThinLTO and a static CRT, so it needs no
+# Visual C++ redistributable. The Linux PGO profile is not used, because MSVC
+# name mangling makes it miss, and BOLT cannot optimize PE files.
+in_manylinux "
+  bin=/build/${name}/bin
+  include='/imsvc/build/xwin/crt/include /imsvc/build/xwin/sdk/include/ucrt /imsvc/build/xwin/sdk/include/um /imsvc/build/xwin/sdk/include/shared'
+  libpath='/libpath:/build/xwin/crt/lib/x86_64 /libpath:/build/xwin/sdk/lib/um/x86_64 /libpath:/build/xwin/sdk/lib/ucrt/x86_64 bcrypt.lib'
+  rc_include='/I /build/xwin/sdk/include/um /I /build/xwin/sdk/include/shared /I /build/xwin/sdk/include/ucrt /I /build/xwin/crt/include'
+  win_cmake=(
+    -G Ninja
+    -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_SYSTEM_NAME=Windows
+    -DCMAKE_SYSTEM_PROCESSOR=AMD64
+    -DCMAKE_C_COMPILER=\${bin}/clang-cl
+    -DCMAKE_CXX_COMPILER=\${bin}/clang-cl
+    -DCMAKE_C_COMPILER_TARGET=x86_64-pc-windows-msvc
+    -DCMAKE_CXX_COMPILER_TARGET=x86_64-pc-windows-msvc
+    -DCMAKE_LINKER=\${bin}/lld-link
+    -DCMAKE_AR=\${bin}/llvm-lib
+    -DCMAKE_RC_COMPILER=\${bin}/llvm-rc
+    -DCMAKE_MT=\${bin}/llvm-mt
+    \"-DCMAKE_C_FLAGS=\${include} /DLIBXML_STATIC\"
+    \"-DCMAKE_CXX_FLAGS=\${include} /DLIBXML_STATIC\"
+    \"-DCMAKE_RC_FLAGS=\${rc_include}\"
+    \"-DCMAKE_EXE_LINKER_FLAGS=\${libpath}\"
+    \"-DCMAKE_SHARED_LINKER_FLAGS=\${libpath}\"
+    \"-DCMAKE_MODULE_LINKER_FLAGS=\${libpath}\"
+    -DCMAKE_ASM_MASM_COMPILER=\${bin}/llvm-ml64
+    -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+  )
+
+  # \`llvm-mt.exe\` needs libxml2 too, so the Windows SDK's \`mt.exe\` is never
+  # needed. Its random numbers come from bcrypt.
+  if [[ ! -f /build/libxml2-win/lib/libxml2s.lib ]]; then
+    cmake -S /build/${libxml2} -B /build/libxml2-win-obj \"\${win_cmake[@]}\" \
+      -DCMAKE_INSTALL_PREFIX=/build/libxml2-win \
+      -DBUILD_SHARED_LIBS=OFF \
+      -DLIBXML2_WITH_ICONV=OFF \
+      -DLIBXML2_WITH_ICU=OFF \
+      -DLIBXML2_WITH_LZMA=OFF \
+      -DLIBXML2_WITH_ZLIB=OFF \
+      -DLIBXML2_WITH_PYTHON=OFF \
+      -DLIBXML2_WITH_PROGRAMS=OFF \
+      -DLIBXML2_WITH_TESTS=OFF \
+      -DLIBXML2_WITH_HTTP=OFF \
+      -DLIBXML2_WITH_FTP=OFF
+    ninja -C /build/libxml2-win-obj install
+  fi
+
+  # The compiler's path changes with every revision, and CMake then reconfigures
+  # without the cross-compiling settings, so always start afresh.
+  rm -rf /build/obj-win
+  cmake -S /src/llvm -B /build/obj-win \"\${win_cmake[@]}\" \
+    -DCMAKE_INSTALL_PREFIX=/build/${win_name} \
+    -DLLVM_HOST_TRIPLE=x86_64-pc-windows-msvc \
+    -DLLVM_NATIVE_TOOL_DIR=/build/obj/bin \
+    -DLLVM_ENABLE_PROJECTS='clang;clang-tools-extra;lld' \
+    -DCLANG_ENABLE_CIR=OFF \
+    -DLLVM_TARGETS_TO_BUILD=X86 \
+    -DLLVM_ENABLE_LTO=Thin \
+    -DLLVM_PARALLEL_LINK_JOBS=4 \
+    -DLLVM_INCLUDE_TESTS=OFF \
+    -DLLVM_INCLUDE_BENCHMARKS=OFF \
+    -DLLVM_INCLUDE_EXAMPLES=OFF \
+    -DLLVM_INCLUDE_DOCS=OFF \
+    -DLLVM_ENABLE_ZLIB=OFF \
+    -DLLVM_ENABLE_ZSTD=OFF \
+    -DLLVM_ENABLE_LIBXML2=FORCE_ON \
+    -DLIBXML2_INCLUDE_DIR=/build/libxml2-win/include/libxml2 \
+    -DLIBXML2_LIBRARY=/build/libxml2-win/lib/libxml2s.lib \
+    -DLLVM_ENABLE_BINDINGS=OFF
+  rm -rf /build/${win_name}
+  ninja -C /build/obj-win install
+  rm -rf /build/${win_name}/include /build/${win_name}/lib/cmake /build/${win_name}/share/man
+  find /build/${win_name}/lib -maxdepth 1 -name '*.lib' -delete
+  # The same compiler-rt for Windows that the Linux toolchain carries.
+  win_resource_dir=\$(ls -d /build/${win_name}/lib/clang/*)
+  mkdir -p \${win_resource_dir}/lib
+  cp -r \$(\${bin}/clang -print-resource-dir)/lib/windows \${win_resource_dir}/lib/
+  cp \${bin}/x86_64-pc-windows-msvc.cfg /build/${win_name}/bin/
+"
+
+# Nothing may need the Visual C++ runtime DLLs. Then compile, link, and run a
+# program with the Windows toolchain under Wine, and merge two manifests with
+# \`llvm-mt.exe\`.
+if "${toolchain}/bin/llvm-readobj" --coff-imports "${win_toolchain}"/bin/*.exe |
+  grep -iE 'Name: (vcruntime|msvcp|api-ms-win-crt|ucrtbase)'; then
+  echo 'FAIL: the Windows toolchain needs the Visual C++ runtime' >&2
+  exit 1
+fi
+(
+  test_dir=$(mktemp -d)
+  cd "${test_dir}"
+  printf '#include <stdio.h>\nint main(void) { printf("hello-%%d\\n", 6 * 7); }\n' > hello.c
+  export WINEPREFIX=${build}/wine WINEDEBUG=-all
+  x=Z:${build}/xwin
+  wine "${win_toolchain}/bin/clang-cl.exe" /O2 hello.c \
+    /imsvc "$x/crt/include" /imsvc "$x/sdk/include/ucrt" /imsvc "$x/sdk/include/um" /imsvc "$x/sdk/include/shared" \
+    /link "/libpath:$x/crt/lib/x86_64" "/libpath:$x/sdk/lib/um/x86_64" "/libpath:$x/sdk/lib/ucrt/x86_64"
+  [[ $(wine hello.exe | tr -d '\r') == hello-42 ]]
+  manifest='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">%s</assembly>'
+  printf "${manifest}" '<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo>' > a.manifest
+  printf "${manifest}" '<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware></windowsSettings></application>' > b.manifest
+  wine "${win_toolchain}/bin/llvm-mt.exe" /nologo /manifest a.manifest /manifest b.manifest /out:merged.xml
+  grep -q requestedExecutionLevel merged.xml
+  grep -q longPathAware merged.xml
+  rm -rf "${test_dir}"
+)
+echo 'Windows smoke test passed.'
+
 tar -C "${build}" -cf - "${name}" | zstd -T0 -19 -o "${build}/${name}.tar.zst" -f
 (cd "${build}" && sha256sum "${name}.tar.zst") | tee "${build}/${name}.tar.zst.sha256"
+rm -f "${build}/${win_name}.zip"
+(cd "${build}" && zip -qr9 "${win_name}.zip" "${win_name}" && sha256sum "${win_name}.zip") | tee "${build}/${win_name}.zip.sha256"
 
 if [[ "${2:-}" == --publish ]]; then
   git -C "${src}" push --force-with-lease origin "HEAD:refs/heads/lilian"
   gh release create "lilian-${revision}" --repo Cons-Cat/llvm-project \
     --target "$(git -C "${src}" rev-parse HEAD)" --title "llvm-lilian ${revision}" \
-    --notes "Portable Linux x86-64 toolchain from \`lilian\` at ${revision} (GlibC 2.28+). It is compiled by clang with full LTO and PGO, and optimized with BOLT, from profiles of building libCat. Includes clang-cl, lld-link, llvm-mt, llvm-lib, llvm-rc, and compiler-rt (builtins, sanitizers, libFuzzer, profiling) for cross-compiling to Windows, llvm-bolt, perf2bolt, and merge-fdata, and lldb, lldb-server, and lldb-dap. clang-repl and lldb have line editing, and clang-repl can run code out of process with llvm-jitlink-executor. Reads and writes zstd-compressed debug info." \
-    "${build}/${name}.tar.zst" "${build}/${name}.tar.zst.sha256"
+    --notes "Portable Linux x86-64 toolchain from \`lilian\` at ${revision} (GlibC 2.28+). It is compiled by clang with full LTO and PGO, and optimized with BOLT, from profiles of building libCat. Includes clang-cl, lld-link, llvm-mt, llvm-lib, llvm-rc, and compiler-rt (builtins, sanitizers, libFuzzer, profiling) for cross-compiling to Windows, llvm-bolt, perf2bolt, and merge-fdata, and lldb, lldb-server, and lldb-dap. clang-repl and lldb have line editing, and clang-repl can run code out of process with llvm-jitlink-executor. Reads and writes zstd-compressed debug info.
+
+Also a Windows x86-64 toolchain (clang, clang-cl, lld-link, llvm-mt, llvm-lib, llvm-rc, clangd, clang-tidy, clang-format, LLVM binutils, and the same compiler-rt), cross-compiled with ThinLTO and a static CRT, so it needs neither the Visual C++ redistributable nor the Windows SDK's tools." \
+    "${build}/${name}.tar.zst" "${build}/${name}.tar.zst.sha256" \
+    "${build}/${win_name}.zip" "${build}/${win_name}.zip.sha256"
 fi
